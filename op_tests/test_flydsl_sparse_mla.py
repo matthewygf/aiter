@@ -28,7 +28,9 @@ block-row space.
 
 import argparse
 import itertools
+import statistics
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -39,12 +41,12 @@ from aiter.ops.flydsl.sparse_mla import (
     flydsl_sparse_mla_fp8ds_fwd,
     flydsl_sparse_mla_fp8ds_supported,
 )
-from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+from aiter.ops.triton.attention.sparse_mla import SUPPORTED_ARCHS, sparse_mla_fwd
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
-SUPPORTED_GFX = ["gfx942", "gfx950"]
+SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1250", "gfx1250-strict"]
 KV_LORA_RANK = 512
 ROPE_DIM = 64
 # fp8_ds_mla record: 512 fp8 latent, 4 f32 per-128 scales, 64 bf16 rope.
@@ -165,6 +167,8 @@ def check_candidate(name, out, lse, ref_out, ref_lse, return_lse):
         assert not out[~live].any(), "flydsl: a row with no valid key is not 0"
         assert (lse is not None) == return_lse
     if return_lse:
+        if name == "flydsl":
+            assert torch.isneginf(lse[~live]).all(), "flydsl: empty-row LSE is not -inf"
         lse_err = checkAllclose(
             ref_lse.float(),
             lse.float(),
@@ -211,7 +215,10 @@ def candidates(q, kv, indptr, indices, has_invalid, return_lse):
             return_lse=return_lse,
         )
 
-    return {"flydsl": call(flydsl_sparse_mla_fp8ds_fwd), "gluon": call(sparse_mla_fwd)}
+    result = {"flydsl": call(flydsl_sparse_mla_fp8ds_fwd)}
+    if get_gfx_runtime() in SUPPORTED_ARCHS:
+        result["gluon"] = call(sparse_mla_fwd)
+    return result
 
 
 @benchmark()
@@ -313,6 +320,83 @@ def check_supported_gate():
     aiter.logger.info("sparse_mla_fp8ds: %d unsupported calls declined", len(declined))
 
 
+def cold_workloads(tokens, topk, slots):
+    """Stage 0A's index streams (same seed, pool and index order)."""
+    rng = np.random.default_rng(17821)
+    idx = np.empty((tokens, topk), dtype=np.int32)
+    for t in range(0, tokens, 32):
+        sample = rng.choice(slots, 3 * topk // 4 + 32 * topk // 4, replace=False)
+        tile = idx[t : t + 32].reshape(32, topk // 4, 4)
+        tile[:, :, :3] = sample[: 3 * topk // 4].reshape(1, topk // 4, 3)
+        tile[:, :, 3] = sample[3 * topk // 4 :].reshape(32, topk // 4)
+    yield "neighbor32-shared75", idx, False, 2048
+    idx = np.stack([rng.choice(slots, topk, replace=False) for _ in range(tokens)])
+    yield "uniform-random", idx.astype(np.int32), False, 2048
+    idx = np.full((tokens, topk), -1, dtype=np.int32)
+    keys = rng.choice(slots, 8 * 1249, replace=False).reshape(8, 1249)
+    for prompt in range(8):
+        for t in range(1024):
+            m = 225 + prompt % 2 + t
+            idx[prompt * 1024 + t, :m] = keys[prompt, :m]
+    yield "causal-737", idx, True, 737
+
+
+def benchmark_cold_hbm():
+    tokens, heads, topk, slots = 8192, 12, 2048, 1 << 20
+    gen = torch.Generator(device="cuda").manual_seed(17821)
+    q = make_q(tokens, heads, 1.0, gen)
+    pool = torch.empty(slots, RECORD_BYTES, dtype=torch.uint8)
+    for chunk in pool.split(8192):
+        chunk.copy_(make_cache(len(chunk), gen))
+    flush = torch.zeros(512 * 2**20 // 4, dtype=torch.int32)
+    assert pool.nbytes >= 512 * 2**20 and flush.nbytes == 512 * 2**20
+    indptr = torch.arange(tokens + 1, dtype=torch.int32) * topk
+    baseline_ms = {
+        "neighbor32-shared75": 8.31,
+        "uniform-random": 8.37,
+        "causal-737": 7.56,
+    }
+    aiter.logger.info(
+        "cold HBM: T=%d H=%d topk=%d pool=%d B flush=%d B",
+        tokens,
+        heads,
+        topk,
+        pool.nbytes,
+        flush.nbytes,
+    )
+    for workload, idx, has_invalid, mean_valid in cold_workloads(tokens, topk, slots):
+        assert (idx >= 0).sum() == tokens * mean_valid
+        indices = torch.as_tensor(idx, device=q.device).flatten()
+        for name, call in candidates(
+            q, pool, indptr, indices, has_invalid, False
+        ).items():
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            timings = []
+            for rep in range(-5, 15):
+                # Same-stream sweep before every sample, outside the event interval.
+                flush.add_(1)
+                start.record()
+                call()
+                end.record()
+                end.synchronize()
+                if rep >= 0:
+                    timings.append(start.elapsed_time(end))
+            med = statistics.median(timings)
+            aiter.logger.info(
+                "cold HBM %s %s median=%.6f ms min=%.6f ms max=%.6f ms "
+                "Stage 0A=%.2f ms speedup=%.3fx samples_ms=%s",
+                workload,
+                name,
+                med,
+                min(timings),
+                max(timings),
+                baseline_ms[workload],
+                baseline_ms[workload] / med,
+                ",".join(f"{ms:.6f}" for ms in timings),
+            )
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -365,7 +449,15 @@ def main():
         help="q scale: 1 gives a near-uniform softmax, 30 a sharp one.\n"
         "    e.g.: --q-gain 30",
     )
+    parser.add_argument(
+        "--cold-hbm",
+        action="store_true",
+        help="Run the Stage 0A cold-HBM workloads instead of accuracy tests.",
+    )
     args = parser.parse_args()
+    if args.cold_hbm:
+        benchmark_cold_hbm()
+        return
 
     check_supported_gate()
 

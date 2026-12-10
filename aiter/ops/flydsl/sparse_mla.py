@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL sparse MLA forward on the fp8_ds_mla cache (gfx942, gfx950).
+"""FlyDSL sparse MLA forward on the fp8_ds_mla cache (gfx942, gfx950, gfx1250).
 
 Covers the slice of `aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd` that
 DeepSeek-V3.2 / Kimi-K3 prefill takes: bf16 q, a 656 B fp8_ds_mla record
-cache, kv_lora_rank 512, rope 64, at most 16 heads, bf16 dots, no sink, no
+cache, kv_lora_rank 512, rope 64, at most 16 heads, dot_precision="bf16", no sink, no
 second segment, no split-K. `flydsl_sparse_mla_fp8ds_supported` says whether
 a call is in that slice, and `flydsl_sparse_mla_fp8ds_min_tokens` gives the
 smallest query batch on which this kernel is faster than `sparse_mla_fwd`.
@@ -17,7 +17,11 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .kernels import sparse_mla_fp8ds_gfx942, sparse_mla_fp8ds_gfx950
+from .kernels import (
+    sparse_mla_fp8ds_gfx942,
+    sparse_mla_fp8ds_gfx950,
+    sparse_mla_fp8ds_gfx1250,
+)
 from .kernels.sparse_mla_fp8ds_gfx950 import (
     KV_LORA_RANK,
     MAX_HEADS,
@@ -43,22 +47,25 @@ _MAX_INDICES = 1 << 29
 _BUILDERS = {
     "gfx942": sparse_mla_fp8ds_gfx942.build_sparse_mla_fp8ds_module,
     "gfx950": sparse_mla_fp8ds_gfx950.build_sparse_mla_fp8ds_module,
+    "gfx1250": sparse_mla_fp8ds_gfx1250.build_sparse_mla_fp8ds_module,
+    "gfx1250-strict": sparse_mla_fp8ds_gfx1250.build_sparse_mla_fp8ds_module,
 }
-# The host-side checks below serve both kernels.
-if (
-    sparse_mla_fp8ds_gfx942.KV_LORA_RANK,
-    sparse_mla_fp8ds_gfx942.QK_ROPE_HEAD_DIM,
-    sparse_mla_fp8ds_gfx942.RECORD_BYTES,
-    sparse_mla_fp8ds_gfx942.MAX_HEADS,
-) != (KV_LORA_RANK, QK_ROPE_HEAD_DIM, RECORD_BYTES, MAX_HEADS):
-    raise ImportError(
-        "The gfx942 and gfx950 FlyDSL sparse MLA kernels disagree on the "
-        "fp8_ds_mla record layout or head limit."
-    )
+# The host-side checks serve every backend.
+for _backend in (sparse_mla_fp8ds_gfx942, sparse_mla_fp8ds_gfx1250):
+    if (
+        _backend.KV_LORA_RANK,
+        _backend.QK_ROPE_HEAD_DIM,
+        _backend.RECORD_BYTES,
+        _backend.MAX_HEADS,
+    ) != (KV_LORA_RANK, QK_ROPE_HEAD_DIM, RECORD_BYTES, MAX_HEADS):
+        raise ImportError(
+            f"{_backend.__name__} disagrees with gfx950 on the record layout or head limit"
+        )
 # Smallest query batch on which this kernel is faster than sparse_mla_fwd,
 # measured for 2048-key rows at H 8..16. Below it (decode, small chunks) the
-# Gluon kernel, which splits the rows, is faster.
-_MIN_TOKENS = {"gfx942": 80, "gfx950": 160}
+# Gluon kernel, which splits the rows, is faster on gfx942/gfx950. Gluon
+# does not serve gfx1250, so enable the FlyDSL path from one token there.
+_MIN_TOKENS = {"gfx942": 80, "gfx950": 160, "gfx1250": 1, "gfx1250-strict": 1}
 
 
 @functools.cache
@@ -128,7 +135,7 @@ def flydsl_sparse_mla_fp8ds_supported(
     reads, no sync), so it is safe under CUDA-graph capture. has_invalid and
     return_lse are accepted with either value.
 
-    True iff: gfx942 or gfx950; q is bf16 [T, H, 576] with 1 <= H <= 16,
+    True iff: a registered GPU architecture; q is bf16 [T, H, 576] with 1 <= H <= 16,
     stride(2) == 1, even token/head strides and a 4 B aligned base; kv_buffer
     has a 16 B aligned base and holds 1-byte fp8_ds_mla records at a 656 B
     pitch ([N, 656], [N, 1, 656], [N, 1, 1, 656] or an unpadded [nb, block, 656])
@@ -140,7 +147,8 @@ def flydsl_sparse_mla_fp8ds_supported(
     epilogue, kv_splits or skip_reduce is used, with dot_precision "bf16".
 
     Not checkable here (it would need a device read): the per-128 KV scales
-    must be powers of two <= 2^7, which vLLM's fp8_ds_mla writer guarantees
+    must be powers of two. The gfx942/gfx950 backends further require scales
+    <= 2^7, which vLLM's fp8_ds_mla writer guarantees
     for any latent with |x| <= 57344 on gfx950 (e4m3fn, max 448) and
     |x| <= 28672 on gfx942 (e4m3fnuz, max 224). See the kernel module
     docstrings.
