@@ -15,6 +15,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
+from flydsl.runtime.device import get_rocm_arch
 
 from .mla_gfx1250.mla_common import _xor16_f32
 from .tensor_shim import GTensor, buf_base_i64, ptr_buf_tensor
@@ -40,10 +41,11 @@ _P_ROW = 144
 _STAGE_BYTES = _BLOCK_N * _ROW
 _Q_BYTES = MAX_HEADS * _ROW
 # Small operands first: [head][wave] max, [wave][scale block][key] scales,
-# [scale block][head][key] P', then Q hi/lo and the two latent stages.
+# P' hi and residual, each [scale block][head][key], then Q hi/lo and K.
 _SCALE_OFF = 256
 _P_OFF = _SCALE_OFF + 1024
-_Q_OFF = _P_OFF + 4 * MAX_HEADS * _P_ROW
+_P_BYTES = 4 * MAX_HEADS * _P_ROW
+_Q_OFF = _P_OFF + 2 * _P_BYTES
 _K_OFF = _Q_OFF + 2 * _Q_BYTES
 _LDS_BYTES = _K_OFF + 2 * _STAGE_BYTES
 _LN2 = 0.6931471805599453
@@ -103,7 +105,25 @@ def _pack(x):
     )
 
 
-def _unpack(x):
+def _decode_e4m3(byte):
+    bits = fx.Int32(byte)
+    mag = bits & 0x7F
+    # Normal: re-bias the exponent from 7 to 127 and align the mantissa.
+    normal = (mag << 20) + (120 << 23)
+    # Subnormal: mantissa * 2**-9, computed exactly using 1 + mantissa/8.
+    subnormal = ((0x3F800000 | (mag << 20)).bitcast(fx.Float32) - 1.0) * (1.0 / 64)
+    decoded = (mag < 8).select(subnormal.bitcast(fx.Int32), normal)
+    decoded = (mag == 0x7F).select(fx.Int32(0x7FC00000), decoded)
+    return (decoded | ((bits & 0x80) << 24)).bitcast(fx.Float32)
+
+
+def _unpack(x, strict):
+    if strict:
+        # A0 cannot use the B0 block16 conversion or the packed-pair FP8
+        # decode (LLVM rejects both). Decode unit-scale E4M3 in registers.
+        return Vec.from_elements(
+            [_decode_e4m3(x.bitcast(fx.Uint8)[i]) for i in range(8)], fx.Float32
+        )
     return Vec(
         rocdl.cvt_scale_pk8_f32_fp8(T.vec(8, T.f32), _raw(x), _raw(fx.Int32(127)), 0)
     )
@@ -134,6 +154,7 @@ class _BoundedIndices(GTensor):
 
 def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
     H = num_heads
+    strict = get_rocm_arch().split(":", 1)[0].startswith("gfx1250-strict")
     if not 1 <= H <= MAX_HEADS:
         raise ValueError(f"num_heads must be in [1, {MAX_HEADS}], got {H}")
     name = (
@@ -192,7 +213,7 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
                     valid = ((p + j) < length) & (fx.Int32(slots[j]) >= 0)
                     last = valid.select(p + j + 1, last)
                 scan_fin = yield [last]
-            last = fx.Int32(scan_fin[0])
+            last = fx.Int32(scan_fin)
             for sh in (1, 2, 4, 8, 16):
                 peer = last.shuffle_xor(sh, 32)
                 last = (last > peer).select(last, peer)
@@ -259,7 +280,7 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
             ]
             hi = [_pack(y) for y in x]
             lo = [
-                _pack((y - _unpack(p)) * Vec.filled(8, 32.0, fx.Float32))
+                _pack((y - _unpack(p, strict)) * Vec.filled(8, 32.0, fx.Float32))
                 for y, p in zip(x, hi)
             ]
             _write(qaddr + w * 128 + j * 32, _pair(*hi, 2))
@@ -376,15 +397,25 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
             for b in range_constexpr(4):
                 # Invalid tokens have exactly zero P', independent of which
                 # real record supplied their latent data.
-                prob = (pvec * scales[b]).to(fx.BFloat16).bitcast(fx.Int32)
-                _write(p_wr + b * MAX_HEADS * _P_ROW, prob)
+                prob = pvec * scales[b]
+                hi = prob.to(fx.BFloat16)
+                # A single bf16 round of P' can swamp a small PV result when
+                # large signed V contributions cancel. Keep its residual.
+                lo = (prob - hi.to(fx.Float32)).to(fx.BFloat16)
+                p_addr = p_wr + b * MAX_HEADS * _P_ROW
+                _write(p_addr, hi.bitcast(fx.Int32))
+                _write(p_addr + _P_BYTES, lo.bitcast(fx.Int32))
             rocdl.s_wait_dscnt(0)
             gpu.barrier()
 
-            pv = [
-                _pair(_read(p_rd + k * 64, 4), _read(p_rd + k * 64 + 32, 4), 4)
-                for k in range_constexpr(2)
-            ]
+            def read_p(addr):
+                return [
+                    _pair(_read(addr + k * 64, 4), _read(addr + k * 64 + 32, 4), 4)
+                    for k in range_constexpr(2)
+                ]
+
+            pv_hi = read_p(p_rd)
+            pv_lo = read_p(p_rd + _P_BYTES)
             av = Vec.from_elements([alpha] * 8, fx.Float32)
             for d in range_constexpr(8):
                 acc = out[d] * av
@@ -397,12 +428,14 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
                                     T.vec(2, T.i32),
                                     fx.to_llvm_ptr(_lds(a + j * 16 * _ROW, align=8)),
                                 )
-                            )
+                            ),
+                            strict,
                         )
                         for j in range_constexpr(2)
                     ]
                     v = _pair(*va, 8).to(fx.BFloat16).bitcast(fx.Int32)
-                    acc = _bf16_dot(v, pv[k], acc)
+                    acc = _bf16_dot(v, pv_hi[k], acc)
+                    acc = _bf16_dot(v, pv_lo[k], acc)
                 out[d] = acc
             fin = yield [m_new, l_new] + out
 
@@ -422,19 +455,28 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         )
         live = den > 0.0
         inv_den = live.select(fx.Float32(1.0) / den, fx.Float32(0.0))
-        if h_ok:
+
+        # Keep GTensor method calls out of the rewritten branch body: FlyDSL
+        # treats the receiver of .store() as mutated loop/branch state.
+        def store_out():
             ob = (qi * stride_o + h * stride_oh + w * 128 + g * 8) // 2
             for d in range_constexpr(8):
                 v = (Vec(fin[2 + d]) * Vec.from_elements([inv_den] * 8, fx.Float32)).to(
                     fx.BFloat16
                 )
                 o_t.store(ob + d * 8, v.bitcast(fx.Int32), vec_size=4)
+
+        def store_lse():
+            lse = live.select(
+                (fx.Float32(fin[0]) + fx.Float32(fx.log2(den))) * _LN2, neg_inf
+            )
+            lse_t.store(qi * H + h, lse.bitcast(fx.Int32))
+
+        if h_ok:
+            store_out()
         if const_expr(return_lse):
             if h_ok & ((w + g) == 0):
-                lse = live.select(
-                    (fx.Float32(fin[0]) + fx.Float32(fx.log2(den))) * _LN2, neg_inf
-                )
-                lse_t.store(qi * H + h, lse.bitcast(fx.Int32))
+                store_lse()
 
     @flyc.jit
     def launch(
