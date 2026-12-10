@@ -70,12 +70,12 @@ def _write(addr, data, elem=None, align=16):
     fx.ptr_store(_raw(Vec(data)), _lds(addr, elem, align))
 
 
-def _global(addr, elem):
-    return _ptr(elem, fx.Int64(addr), fx.AddressSpace.Global, 16)
+def _global(addr, elem, align=16):
+    return _ptr(elem, fx.Int64(addr), fx.AddressSpace.Global, align)
 
 
-def _side(addr):
-    return Vec(fx.generic_load(_global(addr, T.i32), dtype=fx.Vector[fx.Int32, 4]))
+def _side(addr, align=16):
+    return Vec(fx.generic_load(_global(addr, T.i32, align), dtype=fx.Vector[fx.Int32, 4]))
 
 
 def _pair(a, b, n):
@@ -152,9 +152,10 @@ class _BoundedIndices(GTensor):
         )
 
 
-def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
+def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse, strict=None):
     H = num_heads
-    strict = get_rocm_arch().split(":", 1)[0].startswith("gfx1250-strict")
+    if strict is None:
+        strict = get_rocm_arch().split(":", 1)[0] == "gfx1250-strict"
     if not 1 <= H <= MAX_HEADS:
         raise ValueError(f"num_heads must be in [1, {MAX_HEADS}], got {H}")
     name = (
@@ -186,10 +187,8 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         lane = tid % 32
         h, g = lane % 16, lane // 16
         qi = n_q - 1 - fx.Int32(fx.block_idx.x)
-        q_t = GTensor(Q, dtype=T.i32, shape=(-1,))
         ip_t = GTensor(IPTR, dtype=T.i32, shape=(-1,))
         idx_t = _BoundedIndices(IDX, idx_bytes)
-        o_t = GTensor(OUT, dtype=T.i32, shape=(-1,))
         lse_t = GTensor(LSE, dtype=T.i32, shape=(-1,))
         kv_base = buf_base_i64(KV)
         lds = fx.SharedAllocator().allocate(Smem).peek()
@@ -220,6 +219,7 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
             length = _uniform(last)
         nt = (length + _BLOCK_N - 1) // _BLOCK_N
         fallback = _uniform(idx_t[beg + (length > 0).select(length - 1, fx.Int32(0))])
+        fallback = (fallback >= 0).select(fallback, fx.Int32(0))
 
         def idx(p):
             ix = fx.Int32(idx_t[beg + p])
@@ -254,10 +254,13 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         # largest abs value in [128,256); Q = (hi + lo/32) * q_scale.
         h_ok = h < H
         h_safe = h_ok.select(h, fx.Int32(0))
-        qr = (qi * stride_q + h_safe * stride_qh) // 2
+        # Use global pointers: a byte offset from the tensor base can exceed
+        # the 32-bit buffer offset even when the strides themselves fit i32.
+        q_row = buf_base_i64(Q) + fx.Int64(qi) * fx.Int64(stride_q) * 2
+        q_head = q_row + fx.Int64(h_safe) * fx.Int64(stride_qh) * 2
         qaddr = base + _Q_OFF + h * _ROW + g * 16
         qvec = [
-            Vec(q_t.load(qr + w * 64 + 16 * j + g * 8 + 4 * k, vec_size=4))
+            _side(q_head + fx.Int64(w * 256 + g * 32) + 64 * j + 16 * k, align=4)
             .bitcast(fx.BFloat16)
             .to(fx.Float32)
             for j in range_constexpr(4)
@@ -293,10 +296,11 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
                 T.f32,
                 4,
             )
+        rocdl.s_wait_dscnt(0)
         qrope = [
             _pair(
-                q_t.load(qr + 256 + j * 16 + g * 4, vec_size=4),
-                q_t.load(qr + 264 + j * 16 + g * 4, vec_size=4),
+                _side(q_head + fx.Int64(g * 16) + 1024 + j * 64, align=4),
+                _side(q_head + fx.Int64(g * 16) + 1056 + j * 64, align=4),
                 4,
             )
             for j in range_constexpr(2)
@@ -456,16 +460,16 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         live = den > 0.0
         inv_den = live.select(fx.Float32(1.0) / den, fx.Float32(0.0))
 
-        # Keep GTensor method calls out of the rewritten branch body: FlyDSL
-        # treats the receiver of .store() as mutated loop/branch state.
         def store_out():
-            ob = (qi * stride_o + h * stride_oh + w * 128 + g * 8) // 2
+            o_row = buf_base_i64(OUT) + fx.Int64(qi) * fx.Int64(stride_o) * 2
+            ob = o_row + fx.Int64(h) * fx.Int64(stride_oh) * 2 + fx.Int64(w * 256 + g * 16)
             for d in range_constexpr(8):
                 v = (Vec(fin[2 + d]) * Vec.from_elements([inv_den] * 8, fx.Float32)).to(
                     fx.BFloat16
                 )
-                o_t.store(ob + d * 8, v.bitcast(fx.Int32), vec_size=4)
+                fx.generic_store(_global(ob + d * 32, T.i32, 4), v.bitcast(fx.Int32))
 
+        # Keep the GTensor .store() out of the rewritten branch body.
         def store_lse():
             lse = live.select(
                 (fx.Float32(fin[0]) + fx.Float32(fx.log2(den))) * _LN2, neg_inf

@@ -43,6 +43,8 @@ __all__ = [
 # KV rows are addressed in 64 bits, so the cache has no size cap. The index
 # descriptor is sized in bytes (numel * 4) and kept well inside i32.
 _MAX_INDICES = 1 << 29
+# IPTR and LSE still use dword buffers with 32-bit byte offsets.
+_MAX_DWORD_BUFFER_ELEMS = 1 << 30
 
 _BUILDERS = {
     "gfx942": sparse_mla_fp8ds_gfx942.build_sparse_mla_fp8ds_module,
@@ -72,7 +74,10 @@ _MIN_TOKENS = {"gfx942": 80, "gfx950": 160, "gfx1250": 1, "gfx1250-strict": 1}
 def _get_launcher(arch, device_index, num_heads, has_invalid, return_lse):
     # Keyed by device as well: a compiled handle does not launch on another one.
     del device_index
-    return _BUILDERS[arch](num_heads, has_invalid, return_lse)
+    builder = _BUILDERS[arch]
+    if arch in ("gfx1250", "gfx1250-strict"):
+        return builder(num_heads, has_invalid, return_lse, strict=arch == "gfx1250-strict")
+    return builder(num_heads, has_invalid, return_lse)
 
 
 def _kv_rows(kv):
@@ -141,7 +146,8 @@ def flydsl_sparse_mla_fp8ds_supported(
     pitch ([N, 656], [N, 1, 656], [N, 1, 1, 656] or an unpadded [nb, block, 656])
     of any size (rows are addressed in 64 bits; slot ids are int32);
     kv_indptr / kv_indices are 1-D int32 or int64 on q's
-    device with T + 1 / < 2^29 entries; out, if given, is bf16 [T, H, >= 512]
+    device with T + 1 / < 2^29 entries; T + 1 and T * H are both < 2^30;
+    token/head strides fit i32; out, if given, is bf16 [T, H, >= 512]
     with stride(2) == 1, even strides and a 4 B aligned base; and none of
     kv_scale, q_scale, attn_sink, the extra_* segment, the inverse-RoPE / MXFP8
     epilogue, kv_splits or skip_reduce is used, with dot_precision "bf16".
@@ -184,7 +190,12 @@ def flydsl_sparse_mla_fp8ds_supported(
         return False
     if get_gfx_runtime() not in _BUILDERS:
         return False
-    if q.stride(2) != 1 or q.stride(0) % 2 or q.stride(1) % 2:
+    if (
+        num_tokens + 1 >= _MAX_DWORD_BUFFER_ELEMS
+        or num_tokens * num_heads >= _MAX_DWORD_BUFFER_ELEMS
+    ):
+        return False
+    if q.stride(2) != 1 or any(s % 2 or s >= 2**31 for s in q.stride()[:2]):
         return False
     if q.data_ptr() % 4:
         return False
@@ -209,7 +220,7 @@ def flydsl_sparse_mla_fp8ds_supported(
             return False
         if out.shape[2] < KV_LORA_RANK or out.stride(2) != 1:
             return False
-        if out.stride(0) % 2 or out.stride(1) % 2:
+        if any(s % 2 or s >= 2**31 for s in out.stride()[:2]):
             return False
         if out.data_ptr() % 4:
             return False

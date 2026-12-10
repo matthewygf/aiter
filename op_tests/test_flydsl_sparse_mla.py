@@ -292,6 +292,75 @@ def test_sparse_mla_fp8ds_past_4gib(heads, tokens, topk):
     return ret
 
 
+@benchmark()
+def test_sparse_mla_fp8ds_strided(heads, tokens, wide):
+    gen = torch.Generator(device="cuda").manual_seed(73)
+    topk, slots = 128, 384
+    cache = make_cache(slots, gen)
+    indptr, indices, has_invalid = make_indices("holes", tokens, topk, slots, gen)
+
+    def backing(width):
+        row_stride = (1 << 29) + 16 if wide else 128 * width
+        # Only touch the heads under test and their neighbors. Five rows with
+        # a pitch just over 1 GiB put the last row past 4 GiB in each tensor.
+        storage = torch.empty(
+            2 + (tokens - 1) * row_stride + 128 * width, dtype=dtypes.bf16
+        )
+        return storage.as_strided((tokens, 128, width), (row_stride, width, 1), 2)
+
+    q_full = backing(KV_LORA_RANK + ROPE_DIM)
+    out_full = backing(KV_LORA_RANK)
+    q = q_full[:, 1 : heads + 1, :]
+    out = out_full[:, 1 : heads + 1, :]
+    q.copy_(make_q(tokens, heads, 1.0, gen))
+    out_full[:, : heads + 2, :].fill_(1)
+    out.fill_(float("nan"))
+    for view in (q, out):
+        assert view.storage_offset() > 0 and not view.is_contiguous()
+        assert view.data_ptr() % 16 == 4  # only dword-aligned, as the gate permits
+        assert ((tokens - 1) * view.stride(0) * view.element_size() > 2**32) == wide
+
+    kv = cache.unsqueeze(1)
+    assert flydsl_sparse_mla_fp8ds_supported(q, kv, indptr, indices, out=out)
+    ref_out, ref_lse = run_torch(q, cache, indptr, indices, SCALE)
+    result = {"gfx": get_gfx_runtime()}
+    calls = {
+        "flydsl": lambda: flydsl_sparse_mla_fp8ds_fwd(
+            q, kv, indptr, indices, SCALE,
+            has_invalid=has_invalid, out=out, return_lse=True,
+        )
+    }
+    for name, call in calls.items():
+        (actual, lse), us = run_perftest(call)
+        assert actual is out
+        result[f"{name} err"] = check_candidate(name, actual, lse, ref_out, ref_lse, True)
+        roofline(result, name, us, heads, tokens, indices, True)
+    assert (out_full[:, 0, :] == 1).all()
+    assert (out_full[:, heads + 1, :] == 1).all()
+    return result
+
+
+def check_empty_query_batch():
+    heads = 3
+    q = torch.empty(0, heads, KV_LORA_RANK + ROPE_DIM, dtype=dtypes.bf16)
+    out = torch.empty(0, heads, KV_LORA_RANK, dtype=dtypes.bf16)
+    kv = torch.zeros(1, RECORD_BYTES, dtype=torch.uint8)
+    indptr = torch.zeros(1, dtype=torch.int32)
+    indices = torch.empty(0, dtype=torch.int32)
+    assert flydsl_sparse_mla_fp8ds_supported(q, kv, indptr, indices, out=out)
+    for return_lse in (False, True):
+        actual, lse = flydsl_sparse_mla_fp8ds_fwd(
+            q, kv, indptr, indices, SCALE, out=out, return_lse=return_lse
+        )
+        assert actual is out
+        if return_lse:
+            assert lse.shape == (0, heads) and lse.dtype == torch.float32
+            assert lse.device == q.device
+        else:
+            assert lse is None
+    aiter.logger.info("sparse_mla_fp8ds: empty query batch passed")
+
+
 def check_supported_gate():
     """Calls outside the kernel's slice are declined, not run."""
     gen = torch.Generator(device="cuda").manual_seed(1)
@@ -315,6 +384,12 @@ def check_supported_gate():
         "indices on the host": {"kv_indices": indices.cpu()},
         "out narrower than 512": {"out": torch.empty(4, 16, 256, dtype=dtypes.bf16)},
     }
+    # Expand metadata only: the guard must reject before allocating IPTR/LSE.
+    for what, tokens, heads in (("LSE span", 1 << 26, 16), ("IPTR span", (1 << 30) - 1, 1)):
+        declined[what] = {
+            "q": q[:1, :1].expand(tokens, heads, -1),
+            "kv_indptr": indptr[:1].expand(tokens + 1),
+        }
     for what, override in declined.items():
         assert not flydsl_sparse_mla_fp8ds_supported(**(call | override)), what
     aiter.logger.info("sparse_mla_fp8ds: %d unsupported calls declined", len(declined))
@@ -460,6 +535,18 @@ def main():
         return
 
     check_supported_gate()
+    check_empty_query_batch()
+
+    if get_gfx_runtime() in ("gfx1250", "gfx1250-strict"):
+        # The >4 GiB rebasing and this strided-path regression are for gfx1250.
+        df = [
+            test_sparse_mla_fp8ds_strided(3, 5, False),
+            test_sparse_mla_fp8ds_strided(12, 5, True),
+        ]
+        aiter.logger.info(
+            "sparse_mla_fp8ds strided Q/OUT summary (markdown):\n%s",
+            pd.DataFrame(df).to_markdown(index=False),
+        )
 
     df = [
         test_sparse_mla_fp8ds(heads, tokens, topk, case, return_lse, q_gain)
